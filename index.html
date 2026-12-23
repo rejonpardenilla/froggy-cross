@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Froggy Cross">
+<meta name="application-name" content="Froggy Cross">
+<meta name="theme-color" content="#9BD65A">
+<meta name="description" content="You are the car. Bonk the frogs before the tank runs dry.">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+<link rel="icon" type="image/png" sizes="512x512" href="icon-512.png">
+<link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
+<title>Froggy Cross</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #9BD65A;
+               overscroll-behavior: none; -webkit-text-size-adjust: 100%; }
+  body { position: fixed; inset: 0; touch-action: none; -webkit-user-select: none; user-select: none;
+         -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
+  /* The canvas fills the whole visible viewport in any orientation (inset: 0 follows it where 100vh does not),
+     notch and rounded corners included: Unity only hears touches that land on the canvas, so a strip of page
+     around it would be dead to the thumb. The game keeps its HUD out of those areas itself (Web.SafeInsets). */
+  #unity-container { position: fixed; inset: 0; }
+  #unity-canvas { display: block; width: 100%; height: 100%; outline: none; touch-action: none; background: #9BD65A; }
+  /* The page's own screens do stay clear of the notch and the home bar. */
+  #loading, #error { position: fixed; inset: 0; box-sizing: border-box; flex-direction: column;
+         padding: calc(24px + env(safe-area-inset-top)) calc(24px + env(safe-area-inset-right))
+                  calc(24px + env(safe-area-inset-bottom)) calc(24px + env(safe-area-inset-left));
+         align-items: center; justify-content: center; text-align: center; background: #9BD65A;
+         font: 900 28px/1.15 "Trebuchet MS", system-ui, sans-serif; letter-spacing: 2px; color: #fff;
+         text-shadow: 3px 3px 0 #1A1C24; }
+  #loading { display: flex; gap: 22px; }
+  #bar { width: min(62vw, 320px); height: 18px; border: 4px solid #1A1C24; background: #1A1C24; overflow: hidden; }
+  /* Moved with a transform, not its width: the browser keeps animating that while the page is busy starting the game. */
+  #fill { width: 100%; height: 100%; background: #FFD83D; transform: scaleX(0); transform-origin: 0 50%;
+         transition: transform .15s linear; will-change: transform; }
+  #error { display: none; gap: 16px; z-index: 10; cursor: pointer; font-size: clamp(26px, 7vmin, 48px); }
+  #error-action { color: #FFD83D; }
+  /* The reason, small: for a bug report, and the only useful line when the browser is simply too old to start the game. */
+  #error-detail { max-width: 92vw; max-height: 6em; overflow: hidden; overflow-wrap: anywhere; color: #1A1C24;
+         font: 600 14px/1.5 system-ui, sans-serif; letter-spacing: 0; text-shadow: none; }
+  #debug { position: fixed; left: calc(4px + env(safe-area-inset-left)); bottom: calc(4px + env(safe-area-inset-bottom));
+         z-index: 9; pointer-events: none; padding: 2px 5px; background: rgba(0, 0, 0, .6); color: #fff;
+         font: 12px/1.35 monospace; white-space: pre; }
+</style>
+</head>
+<body>
+<div id="unity-container"><canvas id="unity-canvas" tabindex="-1"></canvas></div>
+<div id="loading"><div>FROGGY CROSS</div><div id="bar"><div id="fill"></div></div></div>
+<div id="error"><div id="error-title">SOMETHING BROKE</div><div id="error-action">TAP TO RELOAD</div><div id="error-detail"></div></div>
+<script>
+(function () {
+  // Plain ES5 on purpose: this page must at least show its own error message on any browser that reaches it.
+  "use strict";
+  var canvas = document.getElementById("unity-canvas");
+  var instance = null; // the running game, once it has started
+
+  // ---- Gestures the browser must not take ----
+
+  // No scrolling, pinch-zooming or menus while the player drags to steer.
+  ["touchmove", "gesturestart", "gesturechange", "gestureend"].forEach(function (type) {
+    document.addEventListener(type, function (e) { e.preventDefault(); }, { passive: false });
+  });
+  document.addEventListener("contextmenu", function (e) { e.preventDefault(); });
+  document.addEventListener("dblclick", function (e) { e.preventDefault(); });
+
+  // A drag that starts at the left or right screen edge is "Back" on iOS (and "Forward" on the other side),
+  // which would unload the game mid-run. Claiming the touch stops that. Android's own gesture cannot be
+  // claimed from a page; the game handles that one through the history entry in FroggyCross.jslib.
+  var EDGE_PX = 24;
+  document.addEventListener("touchstart", function (e) {
+    var touches = e.changedTouches || [], width = window.innerWidth;
+    for (var i = 0; i < touches.length; i++) {
+      var x = touches[i].clientX;
+      if (x < EDGE_PX || x > width - EDGE_PX) {
+        if (e.cancelable) e.preventDefault();
+        return;
+      }
+    }
+  }, { passive: false });
+
+  // ---- When it breaks ----
+
+  var broken = false;
+  function showError(title, action, detail) {
+    document.getElementById("loading").style.display = "none";
+    document.getElementById("error-title").textContent = title;
+    document.getElementById("error-action").textContent = action;
+    document.getElementById("error-detail").textContent = String(detail || "").split("\n")[0].slice(0, 200);
+    document.getElementById("error").style.display = "flex";
+  }
+
+  function fatal(detail) {
+    if (broken) return;
+    broken = true;
+    try { console.error(detail); } catch (e) {}
+    showError("SOMETHING BROKE", "TAP TO RELOAD", detail);
+    // Armed a moment later: the finger that was steering when it broke is still down, and lifting it must not
+    // reload the page before the message has even been seen.
+    setTimeout(function () {
+      function reload() { location.reload(); }
+      window.addEventListener("pointerup", reload, true);
+      window.addEventListener("touchend", reload, true);
+      window.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") reload(); }, true);
+    }, 700);
+  }
+
+  // The browser lacks something the game cannot run without (WebGL 2, WebAssembly 2023). Reloading will never
+  // help, so nothing is armed: the screen says what to do instead, with the loader's own reason underneath.
+  function tooOld(detail) {
+    if (broken) return;
+    broken = true;
+    try { console.error(detail); } catch (e) {}
+    showError("THIS BROWSER IS TOO OLD", "UPDATE IT OR TRY ANOTHER ONE", detail);
+    document.getElementById("error").style.cursor = "default";
+  }
+
+  // Which errors are the game's own. Those stop its frame loop for good and get the reload screen; anything
+  // else on the page (browser extensions, scripts an in-app browser injects, "ResizeObserver loop" notices)
+  // only goes to the console.
+  var GAME_ERROR = /wasm|WebAssembly|CompileError|LinkError|RuntimeError|abort\(|memory|array buffer|typed array|call stack|\/Build\/|blob:/i;
+
+  // While the game is still starting, Unity's loader takes ANY uncaught error on the page as its own failure
+  // and gives up on the start-up promise - the game then comes up anyway, underneath an error screen. This
+  // listener is registered before the loader's and hides foreign errors from it. No capture: on its way down
+  // a capturing listener would also swallow the "failed to load" event of the loader script itself.
+  var started = false;
+  function shield(e) {
+    if (started) return; // from here on onUnityError sorts them
+    var err = e.reason || e.error;
+    var text = String((err && (err.stack || err.message)) || err || "") + " " + String(e.message || "") + " " + String(e.filename || "");
+    if (GAME_ERROR.test(text)) return; // the game's own: the loader must see it
+    e.stopImmediatePropagation();
+    try { console.error("Ignored during loading: " + text); } catch (x) {}
+  }
+  window.addEventListener("error", shield);
+  window.addEventListener("unhandledrejection", shield);
+
+  // Once the game runs, Unity hands every uncaught error on the page to this function and by default answers
+  // each with an alert().
+  function onUnityError(message) {
+    message = String(message);
+    if (GAME_ERROR.test(message)) fatal(message);
+    else { try { console.error(message); } catch (e) {} }
+    return true; // handled: no alert
+  }
+
+  // Unity cannot bring back a lost WebGL context (a phone under memory pressure, a GPU driver reset): the canvas stays blank.
+  canvas.addEventListener("webglcontextlost", function (e) {
+    e.preventDefault();
+    fatal("The graphics context was lost");
+  });
+
+  // ---- Render size ----
+
+  // Render target = canvas CSS size x ratio. A budget instead of a fixed cap: phones keep their capped ratio of 2
+  // (1.0-1.6 megapixels), tablets and high-density laptops stop at about 2.2 megapixels instead of 4-6.
+  // `scale` is the frame-rate watchdog's part (below): it only ever goes down.
+  var PIXEL_BUDGET = 2.2e6, PLAIN_SCREEN_BUDGET = 4.2e6, MAX_RATIO = 2, MIN_SCALE = 0.6;
+  var scale = 1;
+  function renderRatio() {
+    var css = Math.max(1, (canvas.clientWidth || window.innerWidth) * (canvas.clientHeight || window.innerHeight));
+    var density = window.devicePixelRatio || 1;
+    var ratio = Math.min(density, MAX_RATIO, Math.sqrt(PIXEL_BUDGET / css));
+    // Under one pixel per CSS pixel the picture turns soft, and the screens where the budget would ask for that
+    // are big desktop monitors: those may spend more before they are scaled down.
+    var plain = Math.min(density, 1);
+    if (ratio < plain) ratio = Math.min(plain, Math.sqrt(PLAIN_SCREEN_BUDGET / css));
+    return ratio * scale;
+  }
+  function applyRatio() {
+    // Unity reads Module.devicePixelRatio every frame and resizes the canvas to match.
+    if (instance) instance.Module.devicePixelRatio = renderRatio();
+  }
+  window.addEventListener("resize", applyRatio);
+
+  // A new scale changes the size of the canvas in pixels, and the game steers by how far a finger moved in
+  // those pixels: resized under a held finger, the car would jump sideways. So a step the watchdog asks for
+  // waits in `wantedScale` until nothing is pressing on the game.
+  var wantedScale = 1, touchDown = false, mouseDown = false;
+  function applyWantedScale() {
+    if (wantedScale === scale || touchDown || mouseDown) return;
+    scale = wantedScale;
+    applyRatio();
+  }
+  function touchChanged(e) {
+    touchDown = !!(e.touches && e.touches.length > 0);
+    applyWantedScale();
+  }
+  ["touchstart", "touchend", "touchcancel"].forEach(function (type) { window.addEventListener(type, touchChanged, true); });
+  window.addEventListener("mousedown", function () { mouseDown = true; }, true);
+  window.addEventListener("mouseup", function () { mouseDown = false; applyWantedScale(); }, true);
+  // A button released outside the window, or a touch the system took away, never reports its end.
+  function nothingHeld() { touchDown = false; mouseDown = false; applyWantedScale(); }
+  window.addEventListener("blur", nothingHeld);
+  document.addEventListener("visibilitychange", nothingHeld);
+
+  // ---- Frame-rate watchdog ----
+
+  // Counts animation frames. While the game runs: two 3-second stretches in a row under 45 frames a second lower
+  // the render scale one step (x0.85, down to 0.6); it is never raised again in this session. Guards that keep
+  // that from blurring the picture for nothing:
+  //  - a display or power-saving mode that only delivers 30 frames a second (the best pace this page has ever
+  //    been given, over ten frames in a row) moves the limit to 22;
+  //  - under 5 frames a second it is not the renderer at all: the browser is holding the page back (a covered
+  //    or off-screen frame, a throttled tab), and fewer pixels would not change that;
+  //  - if a step did not make the frame rate clearly better (a quarter fewer pixels should), pixels are not the
+  //    bottleneck: stop there.
+  var fpsNow = 0, displayHz = 0;
+  (function () {
+    var raf = window.requestAnimationFrame;
+    if (!raf || !window.performance) return;
+    var LOW_FPS = 45, LOW_FPS_30HZ = 22, THROTTLED_FPS = 5, WINDOW_SECONDS = 3, STEP = 0.85, WORTH_IT = 1.08;
+    var frames = 0, secondStart = performance.now(), dirty = false;
+    var runFrames = 0, runStart = 0, bestRun = 0; // the fastest ten frames in a row so far
+    var sum = 0, seconds = 0, settle = 2, low = 0, stepFps = 0, stopped = false;
+
+    // a hidden tab gets no frames: whatever was being measured across it says nothing
+    document.addEventListener("visibilitychange", function () { dirty = true; });
+
+    function forget() { sum = 0; seconds = 0; low = 0; }
+
+    function oneSecond(fps) {
+      fpsNow = fps;
+      if (!instance || stopped) return;
+      if (fps < THROTTLED_FPS) { forget(); return; }
+      // A step still waiting for the finger to lift has not been tried yet: nothing new to learn until it has,
+      // and then the resize itself costs a hitch.
+      if (wantedScale !== scale) { forget(); settle = 1; return; }
+      sum += fps;
+      if (++seconds < WINDOW_SECONDS) return;
+      var average = sum / seconds;
+      sum = 0; seconds = 0;
+      if (settle > 0) { settle--; return; } // the first seconds of a session hitch anyway (shaders, sound rendering)
+      if (average >= (displayHz && displayHz < 40 ? LOW_FPS_30HZ : LOW_FPS)) { low = 0; return; }
+      if (++low < 2) return;
+      low = 0;
+      if (stepFps && average < stepFps * WORTH_IT) { stopped = true; return; }
+      stepFps = average;
+      wantedScale = Math.max(MIN_SCALE, scale * STEP);
+      if (wantedScale <= MIN_SCALE) stopped = true;
+      applyWantedScale();
+    }
+
+    function frame(now) {
+      raf.call(window, frame);
+      frames++;
+      if (++runFrames >= 10) {
+        var run = now - runStart;
+        if (runStart && run > 0 && (!bestRun || run < bestRun)) { bestRun = run; displayHz = 10000 / run; }
+        runStart = now; runFrames = 0;
+      }
+      var span = now - secondStart;
+      if (span < 1000) return;
+      var fps = frames * 1000 / span;
+      frames = 0; secondStart = now;
+      if (dirty || document.hidden) { dirty = false; forget(); return; }
+      oneSecond(fps);
+    }
+    raf.call(window, frame);
+  })();
+
+  // ---- ?debug=1 : frame rate, memory, render size, audio and insets on screen, for testing on a phone ----
+
+  if (/[?&]debug=1(&|$)/.test(location.search)) {
+    var debug = document.createElement("div");
+    debug.id = "debug";
+    document.body.appendChild(debug);
+    setInterval(function () {
+      var text = Math.round(fpsNow) + " fps" + (displayHz ? "  display " + Math.round(displayHz) + " Hz" : "");
+      if (instance) {
+        try {
+          var m = instance.GetMetricsInfo();
+          text += "  heap " + (m.usedWASMHeapSize / 1048576).toFixed(1) + "/" + Math.round(m.totalWASMHeapSize / 1048576) + " MB";
+        } catch (e) {
+          try { text += "  heap " + Math.round(instance.Module.HEAPU8.length / 1048576) + " MB"; } catch (e2) {}
+        }
+      }
+      text += "\n" + canvas.width + "x" + canvas.height + "  ratio " + renderRatio().toFixed(2) + "  scale " + scale.toFixed(2);
+      if (wantedScale !== scale) text += " (" + wantedScale.toFixed(2) + " waiting)";
+      if (instance) {
+        try {
+          // the bridge's own state (FroggyCross.jslib): what the game is told about the notch, and whether sound can play
+          var fc = instance.Module.fc;
+          if (fc && fc.insets) {
+            text += "\ninsets L" + fc.insets[0] + " T" + fc.insets[1] + " R" + fc.insets[2] + " B" + fc.insets[3] + " css px";
+            if (fc.audio !== undefined) text += "  audio " + (fc.audio ? "running" : "asleep");
+          }
+        } catch (e3) {}
+      }
+      debug.textContent = text;
+    }, 500);
+  }
+
+  // ---- Loading ----
+
+  // Unity reports 0 to 0.9 while it downloads, then nothing until the game is up (compiling and starting take
+  // seconds on a phone). From there the bar creeps toward the end on its own, ever slower, so it never looks stuck.
+  var fill = document.getElementById("fill"), creeping = false;
+  var STALL_MS = 90000; // far longer than any phone needs to compile and start
+  function onProgress(progress) {
+    if (creeping) return;
+    if (progress >= 0.899) {
+      creeping = true;
+      fill.style.transition = "transform 30s cubic-bezier(.05, .7, .1, 1)";
+      fill.style.transform = "scaleX(.99)";
+      // The shield above may have hidden a real failure whose text gave nothing away: never creep for ever.
+      setTimeout(function () { if (!instance && !broken) fatal("Loading took too long"); }, STALL_MS);
+      return;
+    }
+    fill.style.transform = "scaleX(" + Math.max(0, progress).toFixed(3) + ")";
+  }
+
+  var buildUrl = "Build";
+  var config = {
+    dataUrl: buildUrl + "/9899d48793ccc0831c7cf281d5e331c9.data.unityweb",
+    frameworkUrl: buildUrl + "/4cfb47750c5a27837ea46d99da0e09bd.framework.js.unityweb",
+    codeUrl: buildUrl + "/c3926ee9a94368ab7e23ebc95691bf67.wasm.unityweb",
+    streamingAssetsUrl: "StreamingAssets",
+    companyName: "FroggyCross",
+    productName: "Froggy Cross",
+    productVersion: "0.1.0",
+    autoSyncPersistentDataPath: true, // anything Unity saves to its own storage is written without manual syncing
+    devicePixelRatio: renderRatio(),
+    errorHandler: onUnityError,
+    showBanner: function (message, type) {
+      if (type === "error") fatal(message); else console.warn(message);
+    }
+  };
+
+  var loader = document.createElement("script");
+  loader.src = buildUrl + "/f57d98cc33c557af491abe1cc2c5f5ab.loader.js";
+  loader.onload = function () {
+    createUnityInstance(canvas, config, onProgress).then(function (unityInstance) {
+      started = true;
+      instance = window.unityInstance = unityInstance;
+      applyRatio();
+      document.getElementById("loading").style.display = "none";
+      canvas.focus();
+    }).catch(function (message) {
+      message = String(message);
+      // "Your browser does not support WebGL 2 / WebAssembly 2023 ...": the loader's wording for a browser that is too old
+      if (/does not support/i.test(message)) tooOld(message); else fatal(message);
+    });
+  };
+  loader.onerror = function () { fatal("Failed to load " + loader.src); };
+  document.body.appendChild(loader);
+})();
+</script>
+</body>
+</html>
